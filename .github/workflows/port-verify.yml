@@ -82,16 +82,17 @@ jobs:
       - name: Timing before and after
         run: |
           model=models/dpdfnet2_48khz_hr.onnx
+          echo "hardware threads: $(nproc)" | tee hardware.txt
           for rep in 1 2 3; do
             echo "### before: one ONNX Runtime thread (old default), rep $rep"
             DPDFNET_ORT_INTRA_THREADS=1 build/dpdfnet-pipeline-benchmark $model 1500 \
               | tee -a before.txt
-            echo "### after: adaptive thread default, rep $rep"
+            echo "### after: shipped thread default, rep $rep"
             build/dpdfnet-pipeline-benchmark $model 1500 | tee -a after.txt
+            echo "### reference: four ONNX Runtime threads, rep $rep"
+            DPDFNET_ORT_INTRA_THREADS=4 build/dpdfnet-pipeline-benchmark $model 1500 \
+              | tee -a four.txt
           done
-          echo "### optional fused graph (scripts/fast-graph-opt.py), new default"
-          build/dpdfnet-pipeline-benchmark build/fast_model.onnx 1500 \
-            | tee -a fused.txt || echo "no fused model in the tree"
 
       - name: Summarize
         run: |
@@ -102,13 +103,11 @@ jobs:
                         (re.search(key + r"=([0-9.]+)", line)
                          for line in open(path)) if m]
               values.sort()
-              return values[len(values)//2]
-          for name in ("before", "after", "fused"):
-              try:
-                  print(name, "median_ms", med(name + ".txt", "median_ms"),
-                        "p99_ms", med(name + ".txt", "p99_ms"))
-              except FileNotFoundError:
-                  pass
+              return values[len(values) // 2] if values else float("nan")
+          print(open("hardware.txt").read().strip())
+          for name in ("before", "after", "four"):
+              print(name, "median_ms", med(name + ".txt", "median_ms"),
+                    "p99_ms", med(name + ".txt", "p99_ms"))
           PY
 
       - name: Upload logs
@@ -122,4 +121,6 @@ jobs:
             ldd.txt
             before.txt
             after.txt
-            fused.txt
+            four.txt
+            toolchain.txt
+            hardware.txt
