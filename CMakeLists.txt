@@ -25,6 +25,7 @@ option(DPDFNET_BUILD_MODEL_SMOKE "Build the standalone DPDFNet model smoke test"
 option(DPDFNET_BUILD_STREAM_DUMP "Build the standalone DPDFNet stream parity dumper" OFF)
 option(DPDFNET_BUILD_QUALITY_BENCHMARK "Build the opt-in local quality benchmark" OFF)
 option(DPDFNET_BUILD_PROCESSOR_BENCHMARK "Build the processor timing benchmark" OFF)
+option(DPDFNET_BUILD_PIPELINE_BENCHMARK "Build the libobs-free pipeline timing benchmark" OFF)
 option(DPDFNET_BUILD_TESTS "Build processor, model contract, and filter lifecycle tests" OFF)
 option(DPDFNET_ENABLE_CEVA "Include the Ceva W7A8 backend on supported targets" OFF)
 option(DPDFNET_COPY_RUNTIME_DEPENDENCIES "Copy ONNX Runtime shared libraries next to CMake-built binaries" ON)
@@ -299,6 +300,26 @@ if(DPDFNET_BUILD_QUALITY_BENCHMARK)
   dpdfnet_copy_runtime_dependencies(dpdfnet-quality-benchmark)
 endif()
 
+if(DPDFNET_BUILD_PIPELINE_BENCHMARK)
+  # No libobs on purpose: this measures the hop path alone, so it also builds
+  # and runs where OBS is not available.
+  add_executable(dpdfnet-pipeline-benchmark
+    tools/pipeline-benchmark.cpp
+    src/dpdfnet-model.cpp
+    src/stft.cpp
+  )
+  target_link_libraries(dpdfnet-pipeline-benchmark PRIVATE
+    ONNXRuntime::ONNXRuntime
+    ${DPDFNET_KISSFFT_TARGET}
+  )
+  if(DPDFNET_PLATFORM_COMPILE_DEFINITIONS)
+    target_compile_definitions(dpdfnet-pipeline-benchmark PRIVATE
+      ${DPDFNET_PLATFORM_COMPILE_DEFINITIONS}
+    )
+  endif()
+  dpdfnet_copy_runtime_dependencies(dpdfnet-pipeline-benchmark)
+endif()
+
 if(DPDFNET_BUILD_PROCESSOR_BENCHMARK)
   add_executable(dpdfnet-processor-benchmark
     tools/processor-benchmark.cpp
@@ -549,6 +570,7 @@ endif()
 # KissFFT and other dependencies keep their own warning settings.
 foreach(target obs-dpdfnet dpdfnet-model-smoke dpdfnet-stream-dump
                dpdfnet-quality-benchmark dpdfnet-processor-benchmark
+               dpdfnet-pipeline-benchmark
                obs-dpdfnet-tests obs-dpdfnet-filter-tests
                dpdfnet-model-contract-test dpdfnet-module-test
                dpdfnet-reference-check)

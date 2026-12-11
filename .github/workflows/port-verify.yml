@@ -1,0 +1,125 @@
+name: Port verify (self-contained, libobs-linked)
+
+# Runs the whole build and the timing proof on a clean Ubuntu runner: no local
+# compiler is needed, and every step is visible in the log.
+on:
+  push:
+    branches: [feat/fast-dpdfnet-48khz-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-measure:
+    runs-on: ubuntu-24.04
+    env:
+      ONNXRUNTIME_VERSION: 1.32.0
+      ONNXRUNTIME_SHA256: bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Show runner and disk before anything
+        run: |
+          nproc
+          free -h
+          df -h /
+          python3 - <<'PY'
+          import platform, subprocess
+          print(platform.platform())
+          print(subprocess.run(["gcc", "--version"], capture_output=True, text=True).stdout.splitlines()[0])
+          PY
+
+      - name: Install the smallest toolchain that links libobs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ libobs-dev libsimde-dev patchelf
+          dpkg-query -W -f='${Package} ${Version} ${Installed-Size}\n' \
+            g++ cmake ninja-build libobs-dev libsimde-dev | tee toolchain.txt
+
+      - name: Show the size of the installed build dependencies
+        run: |
+          echo "installed size in KiB:"
+          awk '{s+=$3} END {print s}' toolchain.txt
+          du -sh /usr/lib/x86_64-linux-gnu/libobs.so* 2>/dev/null || true
+
+      - name: Download ONNX Runtime
+        run: |
+          archive="onnxruntime-linux-x64-$ONNXRUNTIME_VERSION.tgz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v$ONNXRUNTIME_VERSION/$archive"
+          echo "$ONNXRUNTIME_SHA256  $archive" | sha256sum -c -
+          tar -xzf "$archive"
+          echo "ONNXRUNTIME_ROOT=$PWD/onnxruntime-linux-x64-$ONNXRUNTIME_VERSION" >> "$GITHUB_ENV"
+
+      - name: Build the plugin against libobs, with every test and benchmark
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DDPDFNET_WARNINGS_AS_ERRORS=ON \
+            -DDPDFNET_BUILD_TESTS=ON \
+            -DDPDFNET_BUILD_MODEL_SMOKE=ON \
+            -DDPDFNET_BUILD_STREAM_DUMP=ON \
+            -DDPDFNET_BUILD_PROCESSOR_BENCHMARK=ON \
+            -DDPDFNET_BUILD_PIPELINE_BENCHMARK=ON \
+            -DDPDFNET_PLUGIN_DESTINATION=bin/64bit \
+            -DDPDFNET_DATA_DESTINATION=data
+          cmake --build build 2>&1 | tee build.log
+          echo "--- plugin ---"
+          ls -la build/obs-dpdfnet.so
+          echo "--- links against libobs ---"
+          ldd build/obs-dpdfnet.so | tee ldd.txt
+          grep -F libobs ldd.txt
+
+      - name: Run the full ctest suite
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          xvfb-run -a ctest --test-dir build --output-on-failure 2>&1 | tee ctest.log
+
+      - name: Timing before and after
+        run: |
+          model=models/dpdfnet2_48khz_hr.onnx
+          for rep in 1 2 3; do
+            echo "### before: one ONNX Runtime thread (old default), rep $rep"
+            DPDFNET_ORT_INTRA_THREADS=1 build/dpdfnet-pipeline-benchmark $model 1500 \
+              | tee -a before.txt
+            echo "### after: adaptive thread default, rep $rep"
+            build/dpdfnet-pipeline-benchmark $model 1500 | tee -a after.txt
+          done
+          echo "### optional fused graph (scripts/fast-graph-opt.py), new default"
+          build/dpdfnet-pipeline-benchmark build/fast_model.onnx 1500 \
+            | tee -a fused.txt || echo "no fused model in the tree"
+
+      - name: Summarize
+        run: |
+          python3 - <<'PY'
+          import re
+          def med(path, key):
+              values = [float(m.group(1)) for m in
+                        (re.search(key + r"=([0-9.]+)", line)
+                         for line in open(path)) if m]
+              values.sort()
+              return values[len(values)//2]
+          for name in ("before", "after", "fused"):
+              try:
+                  print(name, "median_ms", med(name + ".txt", "median_ms"),
+                        "p99_ms", med(name + ".txt", "p99_ms"))
+              except FileNotFoundError:
+                  pass
+          PY
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: port-verify-logs
+          path: |
+            build.log
+            ctest.log
+            ldd.txt
+            before.txt
+            after.txt
+            fused.txt

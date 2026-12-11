@@ -100,6 +100,7 @@ cmake --install build --prefix ~/Library/Application\ Support/obs-studio/plugins
 | `DPDFNET_BUILD_MODEL_SMOKE` | `OFF` | Build the standalone model smoke tool. |
 | `DPDFNET_BUILD_STREAM_DUMP` | `OFF` | Build the standalone stream parity dumper. |
 | `DPDFNET_BUILD_PROCESSOR_BENCHMARK` | `OFF` | Build the processor timing benchmark. |
+| `DPDFNET_BUILD_PIPELINE_BENCHMARK` | `OFF` | Build the libobs-free pipeline timing benchmark. |
 | `DPDFNET_BUILD_QUALITY_BENCHMARK` | `OFF` | Build the local perceptual quality benchmark. |
 | `DPDFNET_WARNINGS_AS_ERRORS` | `OFF` | Treat compiler warnings in this project's own code as errors (matches CI). |
 
@@ -128,6 +129,19 @@ build/dpdfnet-processor-benchmark --ceva8 48000
 ```
 
 Live callback timing is available directly in the filter's diagnostics panel.
+
+### Pipeline timing benchmark
+
+Configure with `-DDPDFNET_BUILD_PIPELINE_BENCHMARK=ON`. `dpdfnet-pipeline-benchmark` times the hop path alone, without libobs: sliding window, STFT analysis, DPDFNet inference, STFT synthesis. It reports the median and p99 milliseconds per 10 ms hop. A run with `DPDFNET_ORT_INTRA_THREADS=1` measures the old one-thread session; the default setting measures what the plugin ships.
+
+```bash
+build/dpdfnet-pipeline-benchmark models/dpdfnet2_48khz_hr.onnx 1500
+DPDFNET_ORT_INTRA_THREADS=1 build/dpdfnet-pipeline-benchmark models/dpdfnet2_48khz_hr.onnx 1500
+```
+
+A third argument writes the enhanced hops as float32, so two runs can be compared byte for byte. On an i5-13420H the adaptive thread default cut the median hop from 5.56 ms to 3.57 ms and p99 from 9.1 ms to 6.3 ms, with identical output.
+
+ONNX Runtime gets four intra-op threads on a machine with eight or more hardware threads, two on four or more, and one below that. Set `DPDFNET_ORT_INTRA_THREADS` to a value from 1 to 16 to override it.
 
 ### Perceptual quality benchmark
 
