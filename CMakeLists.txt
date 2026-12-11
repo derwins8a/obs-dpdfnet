@@ -208,6 +208,7 @@ endfunction()
 
 add_library(obs-dpdfnet MODULE
   src/dpdfnet-filter.cpp
+  src/dpdfnet-fast-model.cpp
   src/dpdfnet-model.cpp
   src/dpdfnet-processor.cpp
   src/dpdfnet-settings.cpp
@@ -245,6 +246,7 @@ dpdfnet_copy_runtime_dependencies(obs-dpdfnet
 if(DPDFNET_BUILD_MODEL_SMOKE)
   add_executable(dpdfnet-model-smoke
     tools/model-smoke.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/stft.cpp
   )
@@ -263,6 +265,7 @@ endif()
 if(DPDFNET_BUILD_STREAM_DUMP)
   add_executable(dpdfnet-stream-dump
     tools/stream-dump.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/dpdfnet-processor.cpp
     src/stft.cpp
@@ -283,6 +286,7 @@ endif()
 if(DPDFNET_BUILD_QUALITY_BENCHMARK)
   add_executable(dpdfnet-quality-benchmark
     tools/quality-benchmark.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/dpdfnet-processor.cpp
     src/stft.cpp
@@ -305,6 +309,7 @@ if(DPDFNET_BUILD_PIPELINE_BENCHMARK)
   # and runs where OBS is not available.
   add_executable(dpdfnet-pipeline-benchmark
     tools/pipeline-benchmark.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/stft.cpp
   )
@@ -323,6 +328,7 @@ endif()
 if(DPDFNET_BUILD_PROCESSOR_BENCHMARK)
   add_executable(dpdfnet-processor-benchmark
     tools/processor-benchmark.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/dpdfnet-processor.cpp
     src/stft.cpp
@@ -344,6 +350,7 @@ if(DPDFNET_BUILD_TESTS)
   enable_testing()
   add_executable(obs-dpdfnet-tests
     tests/dpdfnet-tests.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/dpdfnet-processor.cpp
     src/dpdfnet-settings.cpp
@@ -365,6 +372,7 @@ if(DPDFNET_BUILD_TESTS)
   add_executable(obs-dpdfnet-filter-tests
     tests/dpdfnet-filter-tests.cpp
     src/dpdfnet-filter.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/dpdfnet-processor.cpp
     src/dpdfnet-settings.cpp
@@ -412,6 +420,7 @@ if(DPDFNET_BUILD_TESTS)
 
   add_executable(dpdfnet-model-contract-test
     tests/model-contract-test.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
   )
   target_link_libraries(dpdfnet-model-contract-test PRIVATE
@@ -426,6 +435,7 @@ if(DPDFNET_BUILD_TESTS)
 
   add_executable(dpdfnet-reference-check
     tools/reference-check.cpp
+    src/dpdfnet-fast-model.cpp
     src/dpdfnet-model.cpp
     src/stft.cpp
   )
@@ -643,6 +653,7 @@ install(DIRECTORY models/
   DESTINATION "${DPDFNET_DATA_DESTINATION}/models"
   FILES_MATCHING
     PATTERN "*.onnx"
+    PATTERN "*.fbin"
     PATTERN "manifest.json"
 )
 

@@ -181,6 +181,32 @@ python scripts/fast-graph-opt.py models/dpdfnet2_48khz_hr.onnx build/dpdfnet2_48
 
 It needs `onnx`, `numpy`, and `onnxruntime` (the same version as the bundled runtime). Compare the result with `tests/compare-bundled-models.py` before bundling it, and update `models/manifest.json` and the contract fixtures if you do.
 
+### C++ runtime for DPDFNet2
+
+`src/dpdfnet-fast-model.cpp` runs the whole `dpdfnet2_48khz_hr` graph in C++:
+AVX2+FMA kernels, no graph dispatch, no transpose copies between nodes, and no
+heap allocations per hop. It reads a flat `dpdfnet2_48khz_hr.fbin` weight bundle
+from the same directory as the `.onnx` file, and `create_dpdfnet_model` picks it
+up automatically. The bundle only loads for the `dpdfnet2_48khz_hr` model;
+other models keep the ONNX Runtime path.
+
+To rebuild the bundle from the model (needs `onnx`, `numpy` and the same
+`onnxruntime` as the plugin):
+
+```bash
+python scripts/export-fast-weights.py models/dpdfnet2_48khz_hr.onnx models/dpdfnet2_48khz_hr.fbin
+```
+
+The runtime must stay within float32 tolerance of ONNX Runtime. The release test
+`dpdfnet-reference-check` runs real speech through it and compares the waveform
+with the recorded reference; it passes with a relative error below `1e-5`.
+
+Two environment variables help when comparing:
+
+- `DPDFNET_DISABLE_FAST_CPP=1` forces the ONNX Runtime path.
+- `DPDFNET_FORCE_SCALAR=1` uses the portable kernels instead of AVX2 (very slow,
+  for testing the fallback).
+
 ### Custom models
 
 A custom ONNX model must:

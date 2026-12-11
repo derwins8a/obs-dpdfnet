@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -39,7 +41,8 @@ int main(int argc, char **argv) {
 
   try {
     const auto open_start = Clock::now();
-    DpdfnetModel model(argv[1]);
+    auto model_ptr = create_dpdfnet_model(argv[1], DpdfnetBackend::Onnx);
+    auto &model = *model_ptr;
     const double open_ms = ms_since(open_start);
 
     StreamingStft stft(model.n_fft(), model.hop_size());
@@ -58,6 +61,21 @@ int main(int argc, char **argv) {
       signal[i] = 0.1f * noise +
                   static_cast<float>(0.04 * std::sin(2.0 * kPi * 180.0 * t)) +
                   static_cast<float>(0.02 * std::sin(2.0 * kPi * 3100.0 * t));
+    }
+
+    // Optional real material: raw mono s16le at 48 kHz, repeated or cut.
+    if (const char *s16le = std::getenv("DPDFNET_BENCH_S16LE")) {
+      std::ifstream file(s16le, std::ios::binary);
+      if (!file)
+        throw std::runtime_error("cannot read DPDFNET_BENCH_S16LE");
+      std::vector<int16_t> pcm((std::istreambuf_iterator<char>(file)),
+                               std::istreambuf_iterator<char>());
+      const size_t samples = pcm.size() / 2;
+      if (samples == 0)
+        throw std::runtime_error("DPDFNET_BENCH_S16LE is empty");
+      auto *words = reinterpret_cast<const int16_t *>(pcm.data());
+      for (size_t i = 0; i < signal.size(); ++i)
+        signal[i] = static_cast<float>(words[i % samples]) / 32768.0f;
     }
 
     std::vector<float> frame(static_cast<size_t>(n_fft));

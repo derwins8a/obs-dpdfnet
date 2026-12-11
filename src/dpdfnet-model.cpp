@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "dpdfnet-model.hpp"
+#include "dpdfnet-fast-model.hpp"
 
 #ifdef DPDFNET_HAVE_CEVA
 #include <dpdfnet-ceva.h>
@@ -488,5 +489,25 @@ create_dpdfnet_model(const std::filesystem::path &path,
 #else
   (void)backend;
 #endif
+  // The hand-written runtime implements the dpdfnet2 48 kHz graph only. A
+  // weight bundle for any other model would produce wrong audio, so refuse
+  // both the bundle and a bundle next to a different model.
+  const std::string stem = path.stem().u8string();
+  const bool is_dpdfnet2_48khz = stem == "dpdfnet2_48khz_hr";
+  const char *disable_fast = std::getenv("DPDFNET_DISABLE_FAST_CPP");
+  if (is_dpdfnet2_48khz &&
+      (!disable_fast || std::string_view(disable_fast) != "1")) {
+    const char *int8_env = std::getenv("DPDFNET_FAST_INT8");
+    const bool use_int8 = int8_env && std::string_view(int8_env) == "1";
+    if (path.extension() == ".fbin" &&
+        DpdfnetFastModel::is_supported_fbin(path)) {
+      return std::make_unique<DpdfnetFastModel>(path, use_int8);
+    }
+    const auto fbin = path.parent_path() / (stem + ".fbin");
+    if (std::filesystem::is_regular_file(fbin) &&
+        DpdfnetFastModel::is_supported_fbin(fbin)) {
+      return std::make_unique<DpdfnetFastModel>(fbin, use_int8);
+    }
+  }
   return std::make_unique<DpdfnetModel>(path);
 }

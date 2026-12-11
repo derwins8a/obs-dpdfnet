@@ -14,7 +14,8 @@ int main(int argc, char **argv) {
   }
 
   try {
-    DpdfnetModel model(argv[1]);
+    auto model_holder = create_dpdfnet_model(argv[1], DpdfnetBackend::Onnx);
+    DpdfnetInference &model = *model_holder;
     StreamingStft stft(model.n_fft(), model.hop_size());
 
     std::vector<float> enhanced_hop;
