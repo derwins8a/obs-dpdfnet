@@ -15,6 +15,21 @@ other dependencies are downloaded for the build.
     [models/manifest.json](models/manifest.json).
   - License text: `LICENSES/Apache-2.0.txt`
 
+## Porting Reference
+
+Not built or shipped. `scripts/fast-graph-opt.py` is a development tool.
+
+- `suyash-singh101/fast-dpdfnet`, Apache-2.0.
+  - `scripts/fast-graph-opt.py` is derived from its `src/fast_dpdfnet/graph_opt.py`
+    and modified for this repository: the rewrites detect their patterns from
+    the graph's wiring and shapes instead of baseline node names, each fusion
+    weighs its own arithmetic cost before it is applied, and every pass reports
+    what it changed or skipped. The GRUCell to native GRU rewrite keeps the
+    original gate reordering.
+  - Modifications are made under Apache-2.0 section 4(b).
+  - Source: [fast-dpdfnet at 87b4d58](https://github.com/suyash-singh101/fast-dpdfnet/tree/87b4d587038bf1c64cc5473da5c1af39cd970329).
+  - License text: `LICENSES/Apache-2.0.txt`
+
 ## Test Data
 
 Not part of the plugin.

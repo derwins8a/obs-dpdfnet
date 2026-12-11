@@ -157,6 +157,16 @@ python scripts/optimize-model.py upstream/dpdfnet8_48khz_hr.onnx models/dpdfnet8
 
 Release builds compare the original and bundled models on a pinned Ceva noisy-speech recording, check audio and recurrent-state snapshots byte for byte, and report median and p99 processor timing. To run the same check locally, build the stream dump and processor benchmark and run `python tests/compare-bundled-models.py <binary-directory> <work-directory> --regenerate`. On Windows include the OBS runtime's `bin/64bit` directory on `PATH`.
 
+### Optimized graph variant
+
+`scripts/fast-graph-opt.py` applies the graph rewrites from [fast-dpdfnet](https://github.com/suyash-singh101/fast-dpdfnet) to a bundled model: it fuses the split deep-filtering convolutions into single `Conv` nodes and rewrites unrolled `GRUCell` subgraphs into native `GRU` nodes. The rewrites keep FP32 weights, the graph inputs and outputs, and every `metadata_props` entry, so the output is a drop-in model. Quantization is not applied.
+
+```bash
+python scripts/fast-graph-opt.py models/dpdfnet2_48khz_hr.onnx build/dpdfnet2_48khz_hr_fast.onnx --report build/fast-graph-opt.json
+```
+
+It needs `onnx`, `numpy`, and `onnxruntime` (the same version as the bundled runtime). Compare the result with `tests/compare-bundled-models.py` before bundling it, and update `models/manifest.json` and the contract fixtures if you do.
+
 ### Custom models
 
 A custom ONNX model must:
