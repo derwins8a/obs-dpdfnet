@@ -681,6 +681,10 @@ void test_backend_switch(const std::filesystem::path &quality_model,
       obs_source_create_private(TEST_SOURCE_ID, "backend owner", settings));
   DirectFilter filter(settings, source);
   const bool available = dpdfnet_ceva_available();
+  // The bundled weight bundle makes the low-CPU model run on the C++ runtime
+  // instead of ONNX Runtime.
+  const bool cpp_runtime = std::filesystem::exists(
+      quality_model.parent_path() / "dpdfnet2_48khz_hr.fbin");
   const auto check = [&](const char *backend, bool custom = false) {
     ObsProperties props(dpdfnet_filter_info.get_properties(filter.get()));
     const std::string summary =
@@ -713,7 +717,10 @@ void test_backend_switch(const std::filesystem::path &quality_model,
   for (const char *selection : {DPDFNET_MODEL_LOW_CPU, DPDFNET_MODEL_QUALITY}) {
     obs_data_set_string(settings, "model_selection", selection);
     dpdfnet_filter_info.update(filter.get(), settings);
-    check(available ? "Ceva W7A8" : "ONNX Runtime FP32");
+    const bool low_cpu = std::string(selection) == DPDFNET_MODEL_LOW_CPU;
+    check(available ? "Ceva W7A8"
+                    : (low_cpu && cpp_runtime ? "C++ FP32 runtime"
+                                              : "ONNX Runtime FP32"));
     const auto before =
         filter_test_instrumentation::callback_allocations.load();
     const auto before_free =

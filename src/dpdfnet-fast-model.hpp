@@ -19,6 +19,8 @@ public:
 
   static bool is_supported_fbin(const std::filesystem::path &fbin_path);
 
+  const char *backend_name() const override { return "C++ FP32 runtime"; }
+
 private:
   void run(std::vector<float> &next_state) override;
   template <bool UseAvx2> void run_impl(float *next_s);

@@ -48,7 +48,7 @@ public:
   const std::filesystem::path &path() const { return model_path_; }
 
   DpdfnetBackend backend() const { return backend_; }
-  const char *backend_name() const {
+  virtual const char *backend_name() const {
     return backend_ == DpdfnetBackend::Onnx ? "ONNX Runtime FP32" : "Ceva W7A8";
   }
 
