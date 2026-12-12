@@ -403,17 +403,17 @@ DPDFNET_AVX2_TARGET void gemv_int8_avx2(const int8_t *W, const float *scales,
   for (int r = 0; r < rows; ++r) {
     const int8_t *wr = W + r * cols;
     __m256i acc = _mm256_setzero_si256();
-    for (int c = 0; c < full; c += 32) {
+    for (int block = 0; block < full; block += 32) {
       const __m256i wv =
-          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wr + c));
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wr + block));
       const __m256i av =
-          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + c));
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + block));
       acc = _mm256_add_epi32(
           acc, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, av), ones));
     }
     int32_t dot = hsum_epi32(acc);
-    for (int c = full; c < cols; ++c)
-      dot += static_cast<int32_t>(wr[c]) * static_cast<int32_t>(xq[c]);
+    for (int tail = full; tail < cols; ++tail)
+      dot += static_cast<int32_t>(wr[tail]) * static_cast<int32_t>(xq[tail]);
     y[r] = static_cast<float>(dot - bias) * scales[r] * xs;
   }
 }
