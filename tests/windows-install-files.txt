@@ -13,6 +13,7 @@
 ./obs-dpdfnet/data/THIRD_PARTY.md
 ./obs-dpdfnet/data/ThirdPartyNotices.txt
 ./obs-dpdfnet/data/locale/en-US.ini
+./obs-dpdfnet/data/models/dpdfnet2_48khz_hr.fbin
 ./obs-dpdfnet/data/models/dpdfnet2_48khz_hr.onnx
 ./obs-dpdfnet/data/models/dpdfnet8_48khz_hr.onnx
 ./obs-dpdfnet/data/models/manifest.json

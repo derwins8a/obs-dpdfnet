@@ -12,6 +12,7 @@
 ./obs-dpdfnet.plugin/Contents/Resources/THIRD_PARTY.md
 ./obs-dpdfnet.plugin/Contents/Resources/ThirdPartyNotices.txt
 ./obs-dpdfnet.plugin/Contents/Resources/locale/en-US.ini
+./obs-dpdfnet.plugin/Contents/Resources/models/dpdfnet2_48khz_hr.fbin
 ./obs-dpdfnet.plugin/Contents/Resources/models/dpdfnet2_48khz_hr.onnx
 ./obs-dpdfnet.plugin/Contents/Resources/models/dpdfnet8_48khz_hr.onnx
 ./obs-dpdfnet.plugin/Contents/Resources/models/manifest.json

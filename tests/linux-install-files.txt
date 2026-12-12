@@ -12,6 +12,7 @@
 ./data/THIRD_PARTY.md
 ./data/ThirdPartyNotices.txt
 ./data/locale/en-US.ini
+./data/models/dpdfnet2_48khz_hr.fbin
 ./data/models/dpdfnet2_48khz_hr.onnx
 ./data/models/dpdfnet8_48khz_hr.onnx
 ./data/models/manifest.json
