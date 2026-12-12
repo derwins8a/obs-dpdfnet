@@ -14,6 +14,9 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #define DPDFNET_X86_64 1
 #else
 #define DPDFNET_X86_64 0
@@ -49,8 +52,19 @@ bool cpu_has_avx2_fma() {
 #if DPDFNET_X86_64
 #if defined(__GNUC__) || defined(__clang__)
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-#elif defined(__AVX2__)
-  return true;
+#elif defined(_MSC_VER)
+  int cpu[4] = {};
+  __cpuid(cpu, 1);
+  const bool osxsave = (cpu[2] & (1 << 27)) != 0;
+  const bool avx = (cpu[2] & (1 << 28)) != 0;
+  const bool fma = (cpu[2] & (1 << 12)) != 0;
+  if (!osxsave || !avx || !fma)
+    return false;
+  const unsigned long long xcr0 = _xgetbv(0);
+  if ((xcr0 & 0x6u) != 0x6u)
+    return false;
+  __cpuid(cpu, 7);
+  return (cpu[1] & (1 << 5)) != 0; // AVX2
 #else
   return false;
 #endif
@@ -566,9 +580,9 @@ DpdfnetFastModel::DpdfnetFastModel(const std::filesystem::path &fbin_path,
 
   initial_state_.assign(static_cast<size_t>(state_size), 0.0f);
   in.read(reinterpret_cast<char *>(initial_state_.data()),
-          481 * sizeof(float));
+          static_cast<std::streamsize>(481 * sizeof(float)));
   in.read(reinterpret_cast<char *>(initial_state_.data() + 481),
-          96 * sizeof(float));
+          static_cast<std::streamsize>(96 * sizeof(float)));
   if (!in)
     throw std::runtime_error("Unexpected EOF reading .fbin norm inits");
 

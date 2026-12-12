@@ -574,6 +574,9 @@ endif()
 
 if(MSVC)
   set(dpdfnet_warning_options /W4 /permissive-)
+  # getenv and the checked CRT file APIs are safe here and std::getenv is the
+  # portable spelling; MSVC's deprecation warning would fail the -Werror build.
+  set(dpdfnet_crt_definitions _CRT_SECURE_NO_WARNINGS)
 else()
   set(dpdfnet_warning_options -Wall -Wextra -Wpedantic)
 endif()
@@ -586,6 +589,9 @@ foreach(target obs-dpdfnet dpdfnet-model-smoke dpdfnet-stream-dump
                dpdfnet-reference-check)
   if(TARGET ${target})
     target_compile_options(${target} PRIVATE ${dpdfnet_warning_options})
+    if(MSVC)
+      target_compile_definitions(${target} PRIVATE ${dpdfnet_crt_definitions})
+    endif()
     set_property(TARGET ${target} PROPERTY
       COMPILE_WARNING_AS_ERROR ${DPDFNET_WARNINGS_AS_ERRORS})
   endif()

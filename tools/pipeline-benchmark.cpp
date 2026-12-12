@@ -68,12 +68,12 @@ int main(int argc, char **argv) {
       std::ifstream file(s16le, std::ios::binary);
       if (!file)
         throw std::runtime_error("cannot read DPDFNET_BENCH_S16LE");
-      std::vector<int16_t> pcm((std::istreambuf_iterator<char>(file)),
-                               std::istreambuf_iterator<char>());
-      const size_t samples = pcm.size() / 2;
+      const std::vector<char> bytes((std::istreambuf_iterator<char>(file)),
+                                    std::istreambuf_iterator<char>());
+      const size_t samples = bytes.size() / 2;
       if (samples == 0)
         throw std::runtime_error("DPDFNET_BENCH_S16LE is empty");
-      auto *words = reinterpret_cast<const int16_t *>(pcm.data());
+      const auto *words = reinterpret_cast<const int16_t *>(bytes.data());
       for (size_t i = 0; i < signal.size(); ++i)
         signal[i] = static_cast<float>(words[i % samples]) / 32768.0f;
     }
