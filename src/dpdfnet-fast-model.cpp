@@ -656,8 +656,9 @@ DPDFNET_AVX2_TARGET void conv_pw_avx2(const float *x, const float *w,
     }
   }
   for (; oc < out_c; ++oc) {
-    const float *w_oc = w + oc * in_c;
-    float *y_oc = y + oc * width;
+    const float *w_oc =
+        w + static_cast<size_t>(oc) * static_cast<size_t>(in_c);
+    float *y_oc = y + static_cast<size_t>(oc) * static_cast<size_t>(width);
     const __m256 bv = _mm256_set1_ps(b[oc]);
     int i = 0;
     for (; i + 7 < width; i += 8) {
