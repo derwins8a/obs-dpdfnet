@@ -68,6 +68,8 @@ std::string low_cpu_model_path() { return module_file(LOW_CPU_MODEL_FILE); }
 const char *fast_mode_status(const std::string &selection, bool enabled) {
   if (selection == DPDFNET_MODEL_CUSTOM)
     return "unavailable for custom models";
+  if (selection == DPDFNET_MODEL_FAST8)
+    return "ignored, the 8-bit model is already selected";
   if (dpdfnet_ceva_available())
     return enabled ? "on" : "off";
 #ifdef DPDFNET_HAVE_CEVA
@@ -101,7 +103,7 @@ std::string selected_model_path(obs_data_t *settings,
                                 const std::string &selection) {
   if (selection == DPDFNET_MODEL_QUALITY)
     return quality_model_path();
-  if (selection == DPDFNET_MODEL_LOW_CPU)
+  if (selection == DPDFNET_MODEL_LOW_CPU || selection == DPDFNET_MODEL_FAST8)
     return low_cpu_model_path();
   const char *path = obs_data_get_string(settings, SETTING_MODEL_PATH);
   return path ? path : "";
@@ -1528,6 +1530,9 @@ obs_properties_t *filter_properties(void *data) {
   obs_property_list_add_string(selection,
                                obs_module_text("DPDFNet.Model.LowCpu"),
                                DPDFNET_MODEL_LOW_CPU);
+  obs_property_list_add_string(selection,
+                               obs_module_text("DPDFNet.Model.Fast8"),
+                               DPDFNET_MODEL_FAST8);
   obs_property_list_add_string(
       selection, obs_module_text("DPDFNet.Model.Custom"), DPDFNET_MODEL_CUSTOM);
   set_tooltip(selection, "DPDFNet.ModelSelection.Tooltip");

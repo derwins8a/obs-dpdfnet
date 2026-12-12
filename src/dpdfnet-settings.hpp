@@ -7,6 +7,7 @@
 enum class DpdfnetBackend;
 constexpr const char *DPDFNET_MODEL_QUALITY = "quality";
 constexpr const char *DPDFNET_MODEL_LOW_CPU = "low_cpu";
+constexpr const char *DPDFNET_MODEL_FAST8 = "fast8";
 constexpr const char *DPDFNET_MODEL_CUSTOM = "custom";
 
 bool dpdfnet_paths_equivalent(const std::string &left,

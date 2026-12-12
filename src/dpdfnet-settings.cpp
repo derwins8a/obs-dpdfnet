@@ -27,11 +27,16 @@ bool dpdfnet_paths_equivalent(const std::string &left,
 bool dpdfnet_known_model_selection(const std::string &selection) {
   return selection == DPDFNET_MODEL_QUALITY ||
          selection == DPDFNET_MODEL_LOW_CPU ||
+         selection == DPDFNET_MODEL_FAST8 ||
          selection == DPDFNET_MODEL_CUSTOM;
 }
 
 DpdfnetBackend dpdfnet_select_backend(const std::string &selection,
                                       bool fast_mode) {
+  // The 8-bit C++ runtime is always selected explicitly; Ceva never overrides
+  // it, so the model list controls which engine runs.
+  if (selection == DPDFNET_MODEL_FAST8)
+    return DpdfnetBackend::Fast8;
   if (fast_mode && dpdfnet_ceva_available()) {
     if (selection == DPDFNET_MODEL_QUALITY)
       return DpdfnetBackend::Ceva8;

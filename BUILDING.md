@@ -201,9 +201,16 @@ The runtime must stay within float32 tolerance of ONNX Runtime. The release test
 `dpdfnet-reference-check` runs real speech through it and compares the waveform
 with the recorded reference; it passes with a relative error below `1e-5`.
 
-Two environment variables help when comparing:
+The model list has a third entry, `DPDFNet2 (8-bit, lowest CPU)`. It runs the
+same graph through the C++ runtime with the recurrent matrices in 7-bit weights
+and 8-bit activations (W7A8), which is the math the Ceva engine uses. The
+weights stay 7-bit so the AVX2 byte-dot kernel cannot saturate. The 8-bit model
+is opt-in: the default entries keep the FP32 path and its exact audio.
+
+Environment variables for comparing:
 
 - `DPDFNET_DISABLE_FAST_CPP=1` forces the ONNX Runtime path.
+- `DPDFNET_FAST_INT8=1` selects the 8-bit runtime without changing settings.
 - `DPDFNET_FORCE_SCALAR=1` uses the portable kernels instead of AVX2 (very slow,
   for testing the fallback).
 

@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-enum class DpdfnetBackend { Onnx, Ceva2, Ceva8 };
+enum class DpdfnetBackend { Onnx, Ceva2, Ceva8, Fast8 };
 
 bool dpdfnet_ceva_available();
 

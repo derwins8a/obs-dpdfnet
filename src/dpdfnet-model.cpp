@@ -484,10 +484,9 @@ std::unique_ptr<DpdfnetInference>
 create_dpdfnet_model(const std::filesystem::path &path,
                      DpdfnetBackend backend) {
 #ifdef DPDFNET_HAVE_CEVA
-  if (backend != DpdfnetBackend::Onnx && dpdfnet_ceva_available())
+  if ((backend == DpdfnetBackend::Ceva2 || backend == DpdfnetBackend::Ceva8) &&
+      dpdfnet_ceva_available())
     return std::make_unique<CevaModel>(path, backend);
-#else
-  (void)backend;
 #endif
   // The hand-written runtime implements the dpdfnet2 48 kHz graph only. A
   // weight bundle for any other model would produce wrong audio, so refuse
@@ -498,7 +497,8 @@ create_dpdfnet_model(const std::filesystem::path &path,
   if (is_dpdfnet2_48khz &&
       (!disable_fast || std::string_view(disable_fast) != "1")) {
     const char *int8_env = std::getenv("DPDFNET_FAST_INT8");
-    const bool use_int8 = int8_env && std::string_view(int8_env) == "1";
+    const bool use_int8 = backend == DpdfnetBackend::Fast8 ||
+                          (int8_env && std::string_view(int8_env) == "1");
     if (path.extension() == ".fbin" &&
         DpdfnetFastModel::is_supported_fbin(path)) {
       return std::make_unique<DpdfnetFastModel>(path, use_int8);

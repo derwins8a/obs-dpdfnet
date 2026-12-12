@@ -3,6 +3,7 @@
 #include "dpdfnet-fast-model.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,67 @@ void dbg_rms_line(const char *tag, const float *p, size_t n) {
 
 constexpr char kMagic[8] = {'D', 'P', 'D', 'F', '2', 'B', 'I', 'N'};
 constexpr uint32_t kVersion = 1;
+
+#ifdef DPDFNET_PROFILE
+namespace {
+double fast_prof_now_ms() {
+  using namespace std::chrono;
+  return duration<double, std::milli>(steady_clock::now().time_since_epoch())
+      .count();
+}
+const char *kFastProfNames[24] = {"preprocess",   "erb_encoder", "dprnn_erb",
+                                  "df_encoder",   "dprnn_df",    "emb+gru_dec",
+                                  "erb_decoder",  "df_decoder",  "df_op",
+                                  "dp_intra_gru", "dp_intra_fc", "dp_inter_erb",
+                                  "dp_intra_df",  "dp_inter_df", "dec3",
+                                  "dec2",         "gru_r_gemv",  "gru_gates",
+                                  "conv_pw",      "conv3x3",     "conv_dw1x3",
+                                  "gemm_nt",      "-",           "-"};
+struct FastProfData {
+  double ms[24] = {};
+  long long hops = 0;
+  ~FastProfData() {
+    if (!hops)
+      return;
+    std::fprintf(stderr, "\n[fast-profile] %lld hops, mean ms/hop:\n", hops);
+    double sum = 0.0;
+    for (int i = 0; i < 24; ++i) {
+      if (ms[i] == 0.0)
+        continue;
+      std::fprintf(stderr, "  %-14s %7.3f\n", kFastProfNames[i], ms[i] / hops);
+      sum += ms[i] / hops;
+    }
+    std::fprintf(stderr, "  %-14s %7.3f\n", "sum", sum);
+  }
+};
+FastProfData &fast_prof() {
+  static FastProfData data;
+  return data;
+}
+} // namespace
+#define PROF_DECL() double prof_t = fast_prof_now_ms()
+#define PROF_MARK(i)                                                           \
+  do {                                                                         \
+    const double n = fast_prof_now_ms();                                       \
+    fast_prof().ms[i] += n - prof_t;                                           \
+    prof_t = n;                                                                \
+  } while (0)
+#define PROF_T0() const double prof_tm_ = fast_prof_now_ms()
+#define PROF_T1(i) (fast_prof().ms[i] += fast_prof_now_ms() - prof_tm_)
+#else
+#define PROF_DECL()                                                            \
+  do {                                                                         \
+  } while (0)
+#define PROF_MARK(i)                                                           \
+  do {                                                                         \
+  } while (0)
+#define PROF_T0()                                                              \
+  do {                                                                         \
+  } while (0)
+#define PROF_T1(i)                                                             \
+  do {                                                                         \
+  } while (0)
+#endif
 
 #if DPDFNET_X86_64
 bool cpu_has_avx2_fma() {
@@ -107,14 +169,31 @@ void gemv_scalar(const float *W, const float *x, float *y, int rows, int cols) {
   }
 }
 
+// Weights are stored as unsigned 7-bit values (w + 64) so that
+// vpmaddubsw(u8, s8) never saturates: 127 * 127 * 2 < 32767. The +64 bias is
+// removed with one scalar term per output vector (64 * sum of activations).
 void gemv_int8_scalar(const int8_t *W, const float *scales, const float *x,
                       float *y, int rows, int cols) {
+  float xmax = 0.0f;
+  for (int c = 0; c < cols; ++c)
+    xmax = std::max(xmax, std::abs(x[c]));
+  const float inv = xmax > 0.0f ? 127.0f / xmax : 0.0f;
+  const float xs = xmax > 0.0f ? xmax / 127.0f : 1.0f;
+  std::vector<int8_t> xq(static_cast<size_t>(cols));
+  int32_t xsum = 0;
+  for (int c = 0; c < cols; ++c) {
+    long q = static_cast<long>(std::lround(x[c] * inv));
+    q = std::clamp(q, -127L, 127L);
+    xq[static_cast<size_t>(c)] = static_cast<int8_t>(q);
+    xsum += static_cast<int32_t>(q);
+  }
+  const int32_t bias = 64 * xsum;
   for (int r = 0; r < rows; ++r) {
     const int8_t *wr = W + r * cols;
-    float s = 0.0f;
+    int32_t dot = 0;
     for (int c = 0; c < cols; ++c)
-      s += static_cast<float>(wr[c]) * x[c];
-    y[r] = s * scales[r];
+      dot += static_cast<int32_t>(wr[c]) * static_cast<int32_t>(xq[c]);
+    y[r] = static_cast<float>(dot - bias) * scales[r] * xs;
   }
 }
 
@@ -218,6 +297,7 @@ DPDFNET_AVX2_TARGET void gemv_avx2(const float *W, const float *x, float *y,
 
 DPDFNET_AVX2_TARGET void gemm_nt_avx2(const float *A, const float *B, float *C,
                                       int M, int N, int K) {
+  PROF_T0();
   int m = 0;
   for (; m + 3 < M; m += 4) {
     const float *a0 = A + (m + 0) * K;
@@ -276,40 +356,82 @@ DPDFNET_AVX2_TARGET void gemm_nt_avx2(const float *A, const float *B, float *C,
   }
   for (; m < M; ++m)
     gemv_avx2(B, A + m * K, C + m * N, N, K);
+  PROF_T1(21);
+}
+
+DPDFNET_AVX2_TARGET inline int32_t hsum_epi32(__m256i v) {
+  __m128i lo = _mm256_castsi256_si128(v);
+  __m128i hi = _mm256_extracti128_si256(v, 1);
+  __m128i s = _mm_add_epi32(lo, hi);
+  s = _mm_hadd_epi32(s, s);
+  s = _mm_hadd_epi32(s, s);
+  return _mm_cvtsi128_si32(s);
 }
 
 DPDFNET_AVX2_TARGET void gemv_int8_avx2(const int8_t *W, const float *scales,
                                         const float *x, float *y, int rows,
                                         int cols) {
-  for (int r = 0; r < rows; r += 4) {
-    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
-    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
-    for (int c = 0; c < cols; c += 8) {
-      __m256 xv = _mm256_loadu_ps(x + c);
-      __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
-          _mm_loadl_epi64(reinterpret_cast<const __m128i *>(W + (r + 0) * cols + c))));
-      __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
-          _mm_loadl_epi64(reinterpret_cast<const __m128i *>(W + (r + 1) * cols + c))));
-      __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
-          _mm_loadl_epi64(reinterpret_cast<const __m128i *>(W + (r + 2) * cols + c))));
-      __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
-          _mm_loadl_epi64(reinterpret_cast<const __m128i *>(W + (r + 3) * cols + c))));
-      s0 = _mm256_fmadd_ps(w0, xv, s0);
-      s1 = _mm256_fmadd_ps(w1, xv, s1);
-      s2 = _mm256_fmadd_ps(w2, xv, s2);
-      s3 = _mm256_fmadd_ps(w3, xv, s3);
+  // One scale for the activation vector, rounded to 8 bits.
+  float xmax = 0.0f;
+  for (int c = 0; c < cols; ++c)
+    xmax = std::max(xmax, std::abs(x[c]));
+  const float inv = xmax > 0.0f ? 127.0f / xmax : 0.0f;
+  const float xs = xmax > 0.0f ? xmax / 127.0f : 1.0f;
+  alignas(32) int8_t xq[1024];
+  alignas(32) int32_t xi[1024];
+  if (cols > 1024)
+    return gemv_int8_scalar(W, scales, x, y, rows, cols);
+  const __m256 vinv = _mm256_set1_ps(inv);
+  const __m256i lo = _mm256_set1_epi32(-127);
+  const __m256i hi = _mm256_set1_epi32(127);
+  int c = 0;
+  for (; c + 7 < cols; c += 8) {
+    __m256i q = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + c), vinv));
+    q = _mm256_min_epi32(_mm256_max_epi32(q, lo), hi);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(xi + c), q);
+  }
+  for (; c < cols; ++c)
+    xi[c] = static_cast<int32_t>(std::lrint(x[c] * inv));
+  int32_t xsum = 0;
+  for (c = 0; c < cols; ++c) {
+    xq[c] = static_cast<int8_t>(xi[c]);
+    xsum += xi[c];
+  }
+  const int32_t bias = 64 * xsum;
+  const int full = cols & ~31;
+  const __m256i ones = _mm256_set1_epi16(1);
+  for (int r = 0; r < rows; ++r) {
+    const int8_t *wr = W + r * cols;
+    __m256i acc = _mm256_setzero_si256();
+    for (int c = 0; c < full; c += 32) {
+      const __m256i wv =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wr + c));
+      const __m256i av =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + c));
+      acc = _mm256_add_epi32(
+          acc, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, av), ones));
     }
-    y[r + 0] = hsum256(s0) * scales[r + 0];
-    y[r + 1] = hsum256(s1) * scales[r + 1];
-    y[r + 2] = hsum256(s2) * scales[r + 2];
-    y[r + 3] = hsum256(s3) * scales[r + 3];
+    int32_t dot = hsum_epi32(acc);
+    for (int c = full; c < cols; ++c)
+      dot += static_cast<int32_t>(wr[c]) * static_cast<int32_t>(xq[c]);
+    y[r] = static_cast<float>(dot - bias) * scales[r] * xs;
   }
 }
 
 DPDFNET_AVX2_TARGET void gru_step_avx2(const float *wx, const float *b_ih,
                                        const float *R, const float *b_hh,
                                        float *h, float *rh, int H) {
+#ifdef DPDFNET_PROFILE
+  double prof_tm = fast_prof_now_ms();
+#endif
   gemv_avx2(R, h, rh, 3 * H, H);
+#ifdef DPDFNET_PROFILE
+  {
+    const double n = fast_prof_now_ms();
+    fast_prof().ms[16] += n - prof_tm;
+    prof_tm = n;
+  }
+#endif
   for (int i = 0; i < H; i += 8) {
     __m256 zv = fast_sigmoid256(_mm256_add_ps(
         _mm256_add_ps(_mm256_loadu_ps(wx + i), _mm256_loadu_ps(b_ih + i)),
@@ -329,6 +451,9 @@ DPDFNET_AVX2_TARGET void gru_step_avx2(const float *wx, const float *b_ih,
     hv = _mm256_fmadd_ps(zv, _mm256_sub_ps(hv, nv), nv);
     _mm256_storeu_ps(h + i, hv);
   }
+#ifdef DPDFNET_PROFILE
+  fast_prof().ms[17] += fast_prof_now_ms() - prof_tm;
+#endif
 }
 
 DPDFNET_AVX2_TARGET void gru_step_int8_avx2(const float *wx, const float *b_ih,
@@ -387,6 +512,7 @@ void gru_step_int8_scalar(const float *wx, const float *b_ih, const int8_t *R_q,
   }
 }
 
+// 7-bit weights biased by +64 so vpmaddubsw stays inside int16 (W7A8).
 void quantize_rows_int8(const std::vector<float> &src, int rows, int cols,
                         std::vector<int8_t> &dst, std::vector<float> &scales) {
   dst.resize(static_cast<size_t>(rows) * cols);
@@ -396,13 +522,14 @@ void quantize_rows_int8(const std::vector<float> &src, int rows, int cols,
     float max_abs = 0.0f;
     for (int c = 0; c < cols; ++c)
       max_abs = std::max(max_abs, std::abs(row[c]));
-    const float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f;
-    const float inv = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
+    const float scale = max_abs > 0.0f ? max_abs / 63.0f : 1.0f;
+    const float inv = max_abs > 0.0f ? 63.0f / max_abs : 0.0f;
     scales[r] = scale;
     int8_t *qrow = dst.data() + r * cols;
     for (int c = 0; c < cols; ++c) {
       int q = static_cast<int>(std::lround(row[c] * inv));
-      qrow[c] = static_cast<int8_t>(std::clamp(q, -127, 127));
+      q = std::clamp(q, -63, 63);
+      qrow[c] = static_cast<int8_t>(q + 64);
     }
   }
 }
@@ -428,22 +555,273 @@ void layer_norm(const float *x, const float *gamma, const float *beta,
 }
 
 #if DPDFNET_X86_64
+// Four output channels by two 8-wide columns: one x load feeds four FMAs per
+// accumulator pair, which keeps the kernel FMA-bound instead of load-bound.
 DPDFNET_AVX2_TARGET void conv_pw_avx2(const float *x, const float *w,
                                       const float *b, float *y, int in_c,
                                       int out_c, int width, bool relu) {
-  for (int oc = 0; oc < out_c; ++oc) {
+  PROF_T0();
+  int oc = 0;
+  for (; oc + 3 < out_c; oc += 4) {
+    const float *w0 = w + (oc + 0) * in_c;
+    const float *w1 = w + (oc + 1) * in_c;
+    const float *w2 = w + (oc + 2) * in_c;
+    const float *w3 = w + (oc + 3) * in_c;
+    float *y0 = y + (oc + 0) * width;
+    float *y1 = y + (oc + 1) * width;
+    float *y2 = y + (oc + 2) * width;
+    float *y3 = y + (oc + 3) * width;
+    const __m256 b0 = _mm256_set1_ps(b[oc + 0]);
+    const __m256 b1 = _mm256_set1_ps(b[oc + 1]);
+    const __m256 b2 = _mm256_set1_ps(b[oc + 2]);
+    const __m256 b3 = _mm256_set1_ps(b[oc + 3]);
+    int i = 0;
+    for (; i + 15 < width; i += 16) {
+      __m256 c00 = b0, c01 = b0, c10 = b1, c11 = b1;
+      __m256 c20 = b2, c21 = b2, c30 = b3, c31 = b3;
+      for (int ic = 0; ic < in_c; ++ic) {
+        const __m256 xa = _mm256_loadu_ps(x + ic * width + i);
+        const __m256 xb = _mm256_loadu_ps(x + ic * width + i + 8);
+        {
+          const __m256 t = _mm256_set1_ps(w0[ic]);
+          c00 = _mm256_fmadd_ps(t, xa, c00);
+          c01 = _mm256_fmadd_ps(t, xb, c01);
+        }
+        {
+          const __m256 t = _mm256_set1_ps(w1[ic]);
+          c10 = _mm256_fmadd_ps(t, xa, c10);
+          c11 = _mm256_fmadd_ps(t, xb, c11);
+        }
+        {
+          const __m256 t = _mm256_set1_ps(w2[ic]);
+          c20 = _mm256_fmadd_ps(t, xa, c20);
+          c21 = _mm256_fmadd_ps(t, xb, c21);
+        }
+        {
+          const __m256 t = _mm256_set1_ps(w3[ic]);
+          c30 = _mm256_fmadd_ps(t, xa, c30);
+          c31 = _mm256_fmadd_ps(t, xb, c31);
+        }
+      }
+      if (relu) {
+        const __m256 z = _mm256_setzero_ps();
+        c00 = _mm256_max_ps(c00, z); c01 = _mm256_max_ps(c01, z);
+        c10 = _mm256_max_ps(c10, z); c11 = _mm256_max_ps(c11, z);
+        c20 = _mm256_max_ps(c20, z); c21 = _mm256_max_ps(c21, z);
+        c30 = _mm256_max_ps(c30, z); c31 = _mm256_max_ps(c31, z);
+      }
+      _mm256_storeu_ps(y0 + i, c00);
+      _mm256_storeu_ps(y0 + i + 8, c01);
+      _mm256_storeu_ps(y1 + i, c10);
+      _mm256_storeu_ps(y1 + i + 8, c11);
+      _mm256_storeu_ps(y2 + i, c20);
+      _mm256_storeu_ps(y2 + i + 8, c21);
+      _mm256_storeu_ps(y3 + i, c30);
+      _mm256_storeu_ps(y3 + i + 8, c31);
+    }
+    for (; i + 7 < width; i += 8) {
+      __m256 c0 = b0, c1 = b1, c2 = b2, c3 = b3;
+      for (int ic = 0; ic < in_c; ++ic) {
+        const __m256 xa = _mm256_loadu_ps(x + ic * width + i);
+        c0 = _mm256_fmadd_ps(_mm256_set1_ps(w0[ic]), xa, c0);
+        c1 = _mm256_fmadd_ps(_mm256_set1_ps(w1[ic]), xa, c1);
+        c2 = _mm256_fmadd_ps(_mm256_set1_ps(w2[ic]), xa, c2);
+        c3 = _mm256_fmadd_ps(_mm256_set1_ps(w3[ic]), xa, c3);
+      }
+      if (relu) {
+        const __m256 z = _mm256_setzero_ps();
+        c0 = _mm256_max_ps(c0, z);
+        c1 = _mm256_max_ps(c1, z);
+        c2 = _mm256_max_ps(c2, z);
+        c3 = _mm256_max_ps(c3, z);
+      }
+      _mm256_storeu_ps(y0 + i, c0);
+      _mm256_storeu_ps(y1 + i, c1);
+      _mm256_storeu_ps(y2 + i, c2);
+      _mm256_storeu_ps(y3 + i, c3);
+    }
+    for (; i < width; ++i) {
+      float a0 = b[oc + 0], a1 = b[oc + 1], a2 = b[oc + 2], a3 = b[oc + 3];
+      for (int ic = 0; ic < in_c; ++ic) {
+        const float xv = x[ic * width + i];
+        a0 += w0[ic] * xv;
+        a1 += w1[ic] * xv;
+        a2 += w2[ic] * xv;
+        a3 += w3[ic] * xv;
+      }
+      y0[i] = (relu && a0 < 0.0f) ? 0.0f : a0;
+      y1[i] = (relu && a1 < 0.0f) ? 0.0f : a1;
+      y2[i] = (relu && a2 < 0.0f) ? 0.0f : a2;
+      y3[i] = (relu && a3 < 0.0f) ? 0.0f : a3;
+    }
+  }
+  for (; oc < out_c; ++oc) {
     const float *w_oc = w + oc * in_c;
     float *y_oc = y + oc * width;
     const __m256 bv = _mm256_set1_ps(b[oc]);
-    for (int i = 0; i < width; i += 8) {
+    int i = 0;
+    for (; i + 7 < width; i += 8) {
       __m256 acc = bv;
-      for (int ic = 0; ic < in_c; ++ic) {
+      for (int ic = 0; ic < in_c; ++ic)
         acc = _mm256_fmadd_ps(_mm256_set1_ps(w_oc[ic]),
                               _mm256_loadu_ps(x + ic * width + i), acc);
-      }
       if (relu)
         acc = _mm256_max_ps(acc, _mm256_setzero_ps());
       _mm256_storeu_ps(y_oc + i, acc);
+    }
+    for (; i < width; ++i) {
+      float acc = b[oc];
+      for (int ic = 0; ic < in_c; ++ic)
+        acc += w_oc[ic] * x[ic * width + i];
+      y_oc[i] = (relu && acc < 0.0f) ? 0.0f : acc;
+    }
+  }
+  PROF_T1(18);
+}
+
+// One output sample of the 3x3 (three time taps) convolution, scalar.
+inline float conv_3x3_t3_at(const float *x, const float *w, int in_c, int oc,
+                            int width, int i) {
+  float acc = 0.0f;
+  for (int ic = 0; ic < in_c; ++ic) {
+    const float *wic = w + (oc * in_c + ic) * 9;
+    for (int kh = 0; kh < 3; ++kh) {
+      const float *xk = x + (ic * 3 + kh) * width;
+      acc += wic[kh * 3 + 0] * (i > 0 ? xk[i - 1] : 0.0f) +
+             wic[kh * 3 + 1] * xk[i] +
+             wic[kh * 3 + 2] * (i + 1 < width ? xk[i + 1] : 0.0f);
+    }
+  }
+  return acc;
+}
+
+DPDFNET_AVX2_TARGET void conv_3x3_t3_avx2(const float *x, const float *w,
+                                          const float *b, float *y, int in_c,
+                                          int out_c, int width, bool relu) {
+  for (int oc = 0; oc < out_c; ++oc) {
+    float *yc = y + oc * width;
+    {
+      const float v = b[oc] + conv_3x3_t3_at(x, w, in_c, oc, width, 0);
+      yc[0] = (relu && v < 0.0f) ? 0.0f : v;
+    }
+    int i = 1;
+    for (; i + 8 <= width - 1; i += 8) {
+      __m256 acc = _mm256_set1_ps(b[oc]);
+      for (int ic = 0; ic < in_c; ++ic) {
+        const float *wic = w + (oc * in_c + ic) * 9;
+        for (int kh = 0; kh < 3; ++kh) {
+          const float *xk = x + (ic * 3 + kh) * width;
+          acc = _mm256_fmadd_ps(_mm256_set1_ps(wic[kh * 3 + 0]),
+                                _mm256_loadu_ps(xk + i - 1), acc);
+          acc = _mm256_fmadd_ps(_mm256_set1_ps(wic[kh * 3 + 1]),
+                                _mm256_loadu_ps(xk + i), acc);
+          acc = _mm256_fmadd_ps(_mm256_set1_ps(wic[kh * 3 + 2]),
+                                _mm256_loadu_ps(xk + i + 1), acc);
+        }
+      }
+      if (relu)
+        acc = _mm256_max_ps(acc, _mm256_setzero_ps());
+      _mm256_storeu_ps(yc + i, acc);
+    }
+    for (; i < width; ++i) {
+      float v = b[oc] + conv_3x3_t3_at(x, w, in_c, oc, width, i);
+      yc[i] = (relu && v < 0.0f) ? 0.0f : v;
+    }
+  }
+}
+
+DPDFNET_AVX2_TARGET void conv_dw_1x1_avx2(const float *x, const float *w,
+                                          const float *b, float *y,
+                                          int channels, int width, bool relu) {
+  const __m256 z = _mm256_setzero_ps();
+  for (int c = 0; c < channels; ++c) {
+    const float *xc = x + c * width;
+    float *yc = y + c * width;
+    const __m256 wv = _mm256_set1_ps(w[c]);
+    const __m256 bv = _mm256_set1_ps(b[c]);
+    int i = 0;
+    for (; i + 7 < width; i += 8) {
+      __m256 v = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xc + i), bv);
+      if (relu)
+        v = _mm256_max_ps(v, z);
+      _mm256_storeu_ps(yc + i, v);
+    }
+    for (; i < width; ++i) {
+      const float v = xc[i] * w[c] + b[c];
+      yc[i] = (relu && v < 0.0f) ? 0.0f : v;
+    }
+  }
+}
+
+// conv0_out: [1, 64, 1, 3], pad_w = 1 -> one mask value per time slot.
+DPDFNET_AVX2_TARGET void mask_conv0_out_avx2(const float *x, const float *w,
+                                             float bias, float *mask,
+                                             int channels, int width) {
+  mask[0] = bias;
+  mask[width - 1] = bias;
+  for (int ic = 0; ic < channels; ++ic) {
+    const float *xc = x + ic * width;
+    const float *wc = w + ic * 3;
+    mask[0] += wc[1] * xc[0] + wc[2] * xc[1];
+    mask[width - 1] += wc[0] * xc[width - 2] + wc[1] * xc[width - 1];
+  }
+  int i = 1;
+  for (; i + 8 <= width - 1; i += 8) {
+    __m256 acc = _mm256_set1_ps(bias);
+    for (int ic = 0; ic < channels; ++ic) {
+      const float *xc = x + ic * width;
+      const float *wc = w + ic * 3;
+      acc = _mm256_fmadd_ps(_mm256_set1_ps(wc[0]),
+                            _mm256_loadu_ps(xc + i - 1), acc);
+      acc = _mm256_fmadd_ps(_mm256_set1_ps(wc[1]),
+                            _mm256_loadu_ps(xc + i), acc);
+      acc = _mm256_fmadd_ps(_mm256_set1_ps(wc[2]),
+                            _mm256_loadu_ps(xc + i + 1), acc);
+    }
+    _mm256_storeu_ps(mask + i, acc);
+  }
+  for (; i < width - 1; ++i) {
+    float v = bias;
+    for (int ic = 0; ic < channels; ++ic) {
+      const float *xc = x + ic * width;
+      const float *wc = w + ic * 3;
+      v += wc[0] * xc[i - 1] + wc[1] * xc[i] + wc[2] * xc[i + 1];
+    }
+    mask[i] = v;
+  }
+}
+
+// df_convp_0: Conv(64->10, 5x1, group=2) over 96 bins.
+DPDFNET_AVX2_TARGET void df_convp0_avx2(const float *x, const float *w,
+                                        float *y, int groups, int out_per_g,
+                                        int in_per_g, int taps, int width) {
+  for (int g = 0; g < groups; ++g) {
+    for (int oc = 0; oc < out_per_g; ++oc) {
+      const int oc_abs = g * out_per_g + oc;
+      float *yo = y + oc_abs * width;
+      int f = 0;
+      for (; f + 7 < width; f += 8) {
+        __m256 acc = _mm256_setzero_ps();
+        for (int ic = 0; ic < in_per_g; ++ic) {
+          const int ic_abs = g * in_per_g + ic;
+          const float *wc = w + (oc_abs * in_per_g + ic) * taps;
+          for (int t = 0; t < taps; ++t)
+            acc = _mm256_fmadd_ps(
+                _mm256_set1_ps(wc[t]),
+                _mm256_loadu_ps(x + (ic_abs * taps + t) * width + f), acc);
+        }
+        _mm256_storeu_ps(yo + f, acc);
+      }
+      for (; f < width; ++f) {
+        float acc = 0.0f;
+        for (int ic = 0; ic < in_per_g; ++ic) {
+          const int ic_abs = g * in_per_g + ic;
+          const float *wc = w + (oc_abs * in_per_g + ic) * taps;
+          for (int t = 0; t < taps; ++t)
+            acc += wc[t] * x[(ic_abs * taps + t) * width + f];
+        }
+        yo[f] = acc;
+      }
     }
   }
 }
@@ -475,6 +853,7 @@ void conv_pw(const float *x, const float *w, const float *b, float *y,
 // Depthwise 1x3 conv with pad_w=1, stride_w=stride
 void conv_dw_1x3(const float *x, const float *w, float *y, int channels,
                  int in_w, int stride_w) {
+  PROF_T0();
   const int out_w = (in_w + 2 - 3) / stride_w + 1;
   for (int c = 0; c < channels; ++c) {
     const float *xc = x + c * in_w;
@@ -491,11 +870,20 @@ void conv_dw_1x3(const float *x, const float *w, float *y, int channels,
       yc[ow] = acc;
     }
   }
+  PROF_T1(20);
 }
 
 // Depthwise 1x1 conv (scale + bias)
 void conv_dw_1x1(const float *x, const float *w, const float *b, float *y,
-                 int channels, int width, bool relu) {
+                 int channels, int width, bool relu, bool avx2) {
+#if DPDFNET_X86_64
+  if (avx2 && width % 8 == 0) {
+    conv_dw_1x1_avx2(x, w, b, y, channels, width, relu);
+    return;
+  }
+#else
+  (void)avx2;
+#endif
   for (int c = 0; c < channels; ++c) {
     const float *xc = x + c * width;
     float *yc = y + c * width;
@@ -509,7 +897,17 @@ void conv_dw_1x1(const float *x, const float *w, const float *b, float *y,
 
 // 3x3 conv with H=3 -> 1, pad_w=1, stride=1
 void conv_3x3_t3(const float *x, const float *w, const float *b, float *y,
-                 int in_c, int out_c, int width, bool relu) {
+                 int in_c, int out_c, int width, bool relu, bool avx2) {
+  PROF_T0();
+#if DPDFNET_X86_64
+  if (avx2 && width % 8 == 0) {
+    conv_3x3_t3_avx2(x, w, b, y, in_c, out_c, width, relu);
+    PROF_T1(19);
+    return;
+  }
+#else
+  (void)avx2;
+#endif
   for (int oc = 0; oc < out_c; ++oc) {
     float *yc = y + oc * width;
     std::fill_n(yc, width, b[oc]);
@@ -532,6 +930,7 @@ void conv_3x3_t3(const float *x, const float *w, const float *b, float *y,
           yc[i] = 0.0f;
     }
   }
+  PROF_T1(19);
 }
 
 } // namespace
@@ -551,6 +950,7 @@ bool DpdfnetFastModel::is_supported_fbin(const std::filesystem::path &fbin_path)
 DpdfnetFastModel::DpdfnetFastModel(const std::filesystem::path &fbin_path,
                                    bool quantize_h256_int8)
     : DpdfnetInference(fbin_path, DpdfnetBackend::Onnx) {
+  int8_ = quantize_h256_int8;
   std::ifstream in(fbin_path, std::ios::binary);
   if (!in)
     throw std::runtime_error("Cannot open .fbin model: " + fbin_path.u8string());
@@ -624,7 +1024,6 @@ DpdfnetFastModel::DpdfnetFastModel(const std::filesystem::path &fbin_path,
     g.B = read_tensor(in);
     if (allow_int8 && quantize_h256_int8) {
       g.is_int8 = true;
-      quantize_rows_int8(g.W, dirs * 3 * hidden, in_dim, g.W_q, g.W_scale);
       quantize_rows_int8(g.R, dirs * 3 * hidden, hidden, g.R_q, g.R_scale);
     }
   };
@@ -655,10 +1054,10 @@ DpdfnetFastModel::DpdfnetFastModel(const std::filesystem::path &fbin_path,
   load_conv_raw(erb_conv3_pw_, 64, 64, 1, 1, 1, 1, 0, true);
 
   for (int b = 0; b < 2; ++b) {
-    load_gru(dprnn_erb_[b].intra_gru, 2, 64, 64, false);
+    load_gru(dprnn_erb_[b].intra_gru, 2, 64, 64, true);
     load_lin(dprnn_erb_[b].fc_intra, 1, 64, 128);
     load_ln(dprnn_erb_[b].ln_intra, 64);
-    load_gru(dprnn_erb_[b].inter_gru, 1, 64, 64, false);
+    load_gru(dprnn_erb_[b].inter_gru, 1, 64, 64, true);
     load_lin(dprnn_erb_[b].fc_inter, 1, 64, 64);
     load_ln(dprnn_erb_[b].ln_inter, 64);
   }
@@ -668,10 +1067,10 @@ DpdfnetFastModel::DpdfnetFastModel(const std::filesystem::path &fbin_path,
   load_conv_raw(df_conv1_pw_, 64, 64, 1, 1, 1, 1, 0, true);
 
   for (int b = 0; b < 2; ++b) {
-    load_gru(dprnn_df_[b].intra_gru, 2, 64, 64, false);
+    load_gru(dprnn_df_[b].intra_gru, 2, 64, 64, true);
     load_lin(dprnn_df_[b].fc_intra, 1, 64, 128);
     load_ln(dprnn_df_[b].ln_intra, 64);
-    load_gru(dprnn_df_[b].inter_gru, 1, 64, 64, false);
+    load_gru(dprnn_df_[b].inter_gru, 1, 64, 64, true);
     load_lin(dprnn_df_[b].fc_inter, 1, 64, 64);
     load_ln(dprnn_df_[b].ln_inter, 64);
   }
@@ -773,6 +1172,7 @@ DPDFNET_AVX2_TARGET void DpdfnetFastModel::run_avx2(float *next_s) {
 template <bool UseAvx2>
 void DpdfnetFastModel::run_impl(float *next_s) {
   constexpr bool avx2 = UseAvx2;
+  PROF_DECL();
   const float *prev_s = recurrent_state().data();
 #ifdef DPDFNET_DEBUG_RMS
   static std::FILE *dump_file = [] {
@@ -829,22 +1229,12 @@ void DpdfnetFastModel::run_impl(float *next_s) {
       const float *b_hh = B_d + 3 * H;
 
       if (g.is_int8) {
-        const int8_t *Wq_d = g.W_q.data() + d * 3 * H * in_dim;
-        const float *Ws_d = g.W_scale.data() + d * 3 * H;
         const int8_t *Rq_d = g.R_q.data() + d * 3 * H * H;
         const float *Rs_d = g.R_scale.data() + d * 3 * H;
-        for (int s = 0; s < steps; ++s) {
-#if DPDFNET_X86_64
-          if (avx2) {
-            gemv_int8_avx2(Wq_d, Ws_d, x + s * in_dim,
-                           buf_gru_wx_.data() + s * 3 * H, 3 * H, in_dim);
-          } else
-#endif
-          {
-            gemv_int8_scalar(Wq_d, Ws_d, x + s * in_dim,
-                             buf_gru_wx_.data() + s * 3 * H, 3 * H, in_dim);
-          }
-        }
+        // The input projection stays FP32: it feeds the recurrent loop, and
+        // quantizing it costs more accuracy than the matvec saves time. A
+        // batched GEMM is also faster than one int8 matvec per step.
+        gemm(x, W_d, buf_gru_wx_.data(), steps, 3 * H, in_dim);
         float *h_cur = h_out + d * H;
         std::copy_n(h_in + d * H, H, h_cur);
         for (int s = 0; s < steps; ++s) {
@@ -938,6 +1328,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     df_feat_[i] = re * inv;
     df_feat_[96 + i] = im * inv;
   }
+  PROF_MARK(0);
 
   // 2. erb_conv0_buffer: state[577..2020) = [3, 481]
   // Next state shifts [1..2] -> [0..1], [2] = erb_feat_
@@ -948,7 +1339,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     std::copy_n(next_s + 577 + t * 481, 480, erb_conv_buf_.data() + t * 480);
 
   conv_3x3_t3(erb_conv_buf_.data(), erb_conv0_.W.data(), erb_conv0_.B.data(),
-              buf_64x480_a_.data(), 1, 64, 480, true);
+              buf_64x480_a_.data(), 1, 64, 480, true, avx2);
   conv_dw_1x3(buf_64x480_a_.data(), erb_conv1_dw_.W.data(),
               buf_convt_cat_.data(), 64, 480, 3);
   conv_pw(buf_convt_cat_.data(), erb_conv1_pw_.W.data(), erb_conv1_pw_.B.data(),
@@ -961,6 +1352,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
               64, 80, 2);
   conv_pw(buf_convt_cat_.data(), erb_conv3_pw_.W.data(), erb_conv3_pw_.B.data(),
           buf_64x40_.data(), 64, 64, 40, true, avx2);
+  PROF_MARK(1);
 
   // 3. dprnn_erb: transpose [64, 40] -> [40, 64]
   // Note: buf_64x40_ holds erb_conv3 output (needed by conv3p skip connection!)
@@ -974,6 +1366,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     float dummy_h[128];
     run_gru(b.intra_gru, buf_dprnn_a_.data(), 40, zero_h_intra,
             buf_intra_out_.data(), dummy_h);
+    PROF_MARK(9);
 #ifdef DPDFNET_DEBUG_RMS
     dbg_rms_line("dprnn_erb_intra", buf_intra_out_.data(), 40 * 128);
 #endif
@@ -986,6 +1379,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
                b.ln_intra.beta.data(), buf_dprnn_b_.data(), 40, 64);
     for (int i = 0; i < 40 * 64; ++i)
       buf_dprnn_a_[i] += buf_dprnn_b_[i];
+    PROF_MARK(10);
 #ifdef DPDFNET_DEBUG_RMS
     dbg_rms_line("dprnn_erb_intra_res", buf_dprnn_a_.data(), 40 * 64);
 #endif
@@ -1024,6 +1418,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
                b.ln_inter.beta.data(), buf_dprnn_b_.data(), 40, 64);
     for (int i = 0; i < 40 * 64; ++i)
       buf_dprnn_a_[i] += buf_dprnn_b_[i];
+    PROF_MARK(11);
 #ifdef DPDFNET_DEBUG_RMS
     dbg_rms_line("dprnn_erb_blk_out", buf_dprnn_a_.data(), 40 * 64);
 #endif
@@ -1034,6 +1429,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
   // The grouped embedding linears read frame-major [time, channel] (the
   // model flattens Transpose(0,2,3,1) output), so keep that layout.
   std::copy_n(buf_dprnn_a_.data(), 40 * 64, buf_64x480_b_.data());
+  PROF_MARK(2);
 
   // 4. df_conv0_buffer: state[7140..7716) = [3, 2, 96]
   std::copy_n(prev_s + 7140 + 192, 2 * 192, next_s + 7140);
@@ -1046,7 +1442,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     }
   }
   conv_3x3_t3(df_conv_buf_.data(), df_conv0_.W.data(), df_conv0_.B.data(),
-              buf_64x96_.data(), 2, 64, 96, true);
+              buf_64x96_.data(), 2, 64, 96, true, avx2);
   // Save df_conv0 output into df_convp_buffer: state[15140..45860) = [5, 64, 96]
   std::copy_n(prev_s + 15140 + 64 * 96, 4 * 64 * 96, next_s + 15140);
   std::copy_n(buf_64x96_.data(), 64 * 96, next_s + 15140 + 4 * 64 * 96);
@@ -1055,6 +1451,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
               64, 96, 2);
   conv_pw(buf_convt_cat_.data(), df_conv1_pw_.W.data(), df_conv1_pw_.B.data(),
           buf_64x48_.data(), 64, 64, 48, true, avx2);
+  PROF_MARK(3);
 
   // 5. dprnn_df: transpose [64, 48] -> [48, 64]
   for (int f = 0; f < 48; ++f)
@@ -1066,6 +1463,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     float dummy_h[128];
     run_gru(b.intra_gru, buf_dprnn_a_.data(), 48, zero_h_intra,
             buf_intra_out_.data(), dummy_h);
+    PROF_MARK(12);
     gemm(buf_intra_out_.data(), b.fc_intra.W.data(), buf_dprnn_b_.data(), 48,
          64, 128);
     for (int f = 0; f < 48; ++f)
@@ -1107,9 +1505,11 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     for (int i = 0; i < 48 * 64; ++i)
       buf_dprnn_a_[i] += buf_dprnn_b_[i];
   }
+  PROF_MARK(13);
   for (int f = 0; f < 48; ++f)
     for (int c = 0; c < 64; ++c)
       buf_64x48_[c * 48 + f] = buf_dprnn_a_[f * 64 + c];
+  PROF_MARK(4);
 
   // 6. Bottleneck + enc/emb_gru
   run_lin(df_fc_emb_, buf_dprnn_a_.data(), buf_emb_df_.data(), true);
@@ -1142,10 +1542,11 @@ void DpdfnetFastModel::run_impl(float *next_s) {
           buf_256_c_.data(), next_s + 14372);
   run_lin(erb_dec_lin_out_, buf_256_c_.data(), buf_512_.data(), true);
   run_lin(erb_dec_fc_, buf_512_.data(), buf_2560_.data(), true);
+  PROF_MARK(5);
 
   // Reshape [40, 64] -> Transpose [64, 40] + conv3p(erb_conv3)
   conv_dw_1x1(buf_64x40_.data(), conv3p_.W.data(), conv3p_.B.data(),
-              buf_64x480_b_.data(), 64, 40, true);
+              buf_64x480_b_.data(), 64, 40, true, avx2);
   for (int c = 0; c < 64; ++c)
     for (int f = 0; f < 40; ++f)
       buf_64x480_b_[c * 40 + f] += buf_2560_[f * 64 + c];
@@ -1164,10 +1565,11 @@ void DpdfnetFastModel::run_impl(float *next_s) {
   conv_pw(buf_64x480_b_.data(), convt3_pw_.W.data(), convt3_pw_.B.data(),
           buf_convt_cat_.data(), 64, 64, 80, true, avx2);
   std::copy_n(buf_convt_cat_.data(), 64 * 80, buf_64x480_b_.data());
+  PROF_MARK(14);
 
   // conv2p(erb_conv2) + convt2: 80 -> 160
   conv_dw_1x1(buf_64x80_.data(), conv2p_.W.data(), conv2p_.B.data(),
-              buf_convt_cat_.data(), 64, 80, true);
+              buf_convt_cat_.data(), 64, 80, true, avx2);
   for (int i = 0; i < 64 * 80; ++i)
     buf_64x480_b_[i] += buf_convt_cat_[i];
   conv_dw_1x3(buf_64x480_b_.data(), convt2_0_.W.data(), buf_convt_cat_.data(),
@@ -1183,10 +1585,11 @@ void DpdfnetFastModel::run_impl(float *next_s) {
   conv_pw(buf_64x480_b_.data(), convt2_pw_.W.data(), convt2_pw_.B.data(),
           buf_convt_cat_.data(), 64, 64, 160, true, avx2);
   std::copy_n(buf_convt_cat_.data(), 64 * 160, buf_64x480_b_.data());
+  PROF_MARK(15);
 
   // conv1p(erb_conv1) + convt1: 160 -> 480
   conv_dw_1x1(buf_64x160_.data(), conv1p_.W.data(), conv1p_.B.data(),
-              buf_convt_cat_.data(), 64, 160, true);
+              buf_convt_cat_.data(), 64, 160, true, avx2);
   for (int i = 0; i < 64 * 160; ++i)
     buf_64x480_b_[i] += buf_convt_cat_[i];
   conv_dw_1x3(buf_64x480_b_.data(), convt1_0_.W.data(), buf_convt_cat_.data(),
@@ -1210,24 +1613,33 @@ void DpdfnetFastModel::run_impl(float *next_s) {
 
   // conv0p(erb_conv0) + conv0_out: 480 -> 1x480 -> Sigmoid -> ReflectPad 481
   conv_dw_1x1(buf_64x480_a_.data(), conv0p_.W.data(), conv0p_.B.data(),
-              buf_convt_cat_.data(), 64, 480, true);
+              buf_convt_cat_.data(), 64, 480, true, avx2);
   for (int i = 0; i < 64 * 480; ++i)
     buf_64x480_b_[i] += buf_convt_cat_[i];
 
   // conv0_out: [1, 64, 1, 3] with pad_w=1, stride=1 -> [480] + Sigmoid
-  std::fill_n(buf_mask_.data(), 480, conv0_out_.B[0]);
-  for (int ic = 0; ic < 64; ++ic) {
-    const float *xc = buf_64x480_b_.data() + ic * 480;
-    const float *wc = conv0_out_.W.data() + ic * 3;
-    const float w0 = wc[0], w1 = wc[1], w2 = wc[2];
-    buf_mask_[0] += w1 * xc[0] + w2 * xc[1];
-    for (int i = 1; i < 479; ++i)
-      buf_mask_[i] += w0 * xc[i - 1] + w1 * xc[i] + w2 * xc[i + 1];
-    buf_mask_[479] += w0 * xc[478] + w1 * xc[479];
+#if DPDFNET_X86_64
+  if (avx2) {
+    mask_conv0_out_avx2(buf_64x480_b_.data(), conv0_out_.W.data(),
+                        conv0_out_.B[0], buf_mask_.data(), 64, 480);
+  } else
+#endif
+  {
+    std::fill_n(buf_mask_.data(), 480, conv0_out_.B[0]);
+    for (int ic = 0; ic < 64; ++ic) {
+      const float *xc = buf_64x480_b_.data() + ic * 480;
+      const float *wc = conv0_out_.W.data() + ic * 3;
+      const float w0 = wc[0], w1 = wc[1], w2 = wc[2];
+      buf_mask_[0] += w1 * xc[0] + w2 * xc[1];
+      for (int i = 1; i < 479; ++i)
+        buf_mask_[i] += w0 * xc[i - 1] + w1 * xc[i] + w2 * xc[i + 1];
+      buf_mask_[479] += w0 * xc[478] + w1 * xc[479];
+    }
   }
   for (int i = 0; i < 480; ++i)
     buf_mask_[i] = sigmoid_scalar(buf_mask_[i]);
   buf_mask_[480] = buf_mask_[478]; // ReflectPad(0, 1)
+  PROF_MARK(6);
 
   // 8. DF Decoder (uses buf_emb_df_ = enc_emb_lin_out)
   run_lin(df_dec_lin_in_, buf_emb_df_.data(), buf_256_a_.data(), true);
@@ -1249,19 +1661,27 @@ void DpdfnetFastModel::run_impl(float *next_s) {
                   buf_df_convp_in_.data() + (c * 5 + t) * 96);
 
   // df_convp_0: Conv(64->10, 5x1, group=2) -> [10, 96]
-  for (int g = 0; g < 2; ++g) {
-    for (int oc = 0; oc < 5; ++oc) {
-      const int oc_abs = g * 5 + oc;
-      float *yo = buf_df_10x96_.data() + oc_abs * 96;
-      std::fill_n(yo, 96, 0.0f);
-      for (int ic = 0; ic < 32; ++ic) {
-        const int ic_abs = g * 32 + ic;
-        const float *w = df_convp_0_.W.data() + (oc_abs * 32 + ic) * 5;
-        for (int t = 0; t < 5; ++t) {
-          const float wt = w[t];
-          const float *xi = buf_df_convp_in_.data() + (ic_abs * 5 + t) * 96;
-          for (int f = 0; f < 96; ++f)
-            yo[f] += wt * xi[f];
+#if DPDFNET_X86_64
+  if (avx2) {
+    df_convp0_avx2(buf_df_convp_in_.data(), df_convp_0_.W.data(),
+                   buf_df_10x96_.data(), 2, 5, 32, 5, 96);
+  } else
+#endif
+  {
+    for (int g = 0; g < 2; ++g) {
+      for (int oc = 0; oc < 5; ++oc) {
+        const int oc_abs = g * 5 + oc;
+        float *yo = buf_df_10x96_.data() + oc_abs * 96;
+        std::fill_n(yo, 96, 0.0f);
+        for (int ic = 0; ic < 32; ++ic) {
+          const int ic_abs = g * 32 + ic;
+          const float *w = df_convp_0_.W.data() + (oc_abs * 32 + ic) * 5;
+          for (int t = 0; t < 5; ++t) {
+            const float wt = w[t];
+            const float *xi = buf_df_convp_in_.data() + (ic_abs * 5 + t) * 96;
+            for (int f = 0; f < 96; ++f)
+              yo[f] += wt * xi[f];
+          }
         }
       }
     }
@@ -1282,6 +1702,7 @@ void DpdfnetFastModel::run_impl(float *next_s) {
       }
     }
   }
+  PROF_MARK(7);
 
   // 9. mask: state[45860..48746) = [3, 481, 2]
   std::copy_n(prev_s + 45860 + 481 * 2, 2 * 481 * 2, next_s + 45860);
@@ -1324,6 +1745,10 @@ void DpdfnetFastModel::run_impl(float *next_s) {
     out_spec_[2 * f] = mid_spec[2 * f] * inv_wnorm_;
     out_spec_[2 * f + 1] = mid_spec[2 * f + 1] * inv_wnorm_;
   }
+  PROF_MARK(8);
+#ifdef DPDFNET_PROFILE
+  ++fast_prof().hops;
+#endif
 #ifdef DPDFNET_DEBUG_RMS
   auto dbg_rms = [](const char *tag, const float *p, size_t n) {
     double s = 0;

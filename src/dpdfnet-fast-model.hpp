@@ -19,7 +19,9 @@ public:
 
   static bool is_supported_fbin(const std::filesystem::path &fbin_path);
 
-  const char *backend_name() const override { return "C++ FP32 runtime"; }
+  const char *backend_name() const override {
+    return int8_ ? "C++ W7A8 runtime" : "C++ FP32 runtime";
+  }
 
 private:
   void run(std::vector<float> &next_state) override;
@@ -35,10 +37,8 @@ private:
     std::vector<float> W; // [dirs, 3*H, in_dim]
     std::vector<float> R; // [dirs, 3*H, H]
     std::vector<float> B; // [dirs, 6*H]
-    // Optional INT8 quantized W and R for H=256 GRUs
+    // Optional W7A8 quantized recurrent matrix (see load_gru)
     bool is_int8 = false;
-    std::vector<int8_t> W_q;
-    std::vector<float> W_scale;
     std::vector<int8_t> R_q;
     std::vector<float> R_scale;
   };
@@ -69,6 +69,7 @@ private:
     std::vector<float> beta;
   };
 
+  bool int8_ = false;
   float wnorm_ = 1.0f;
   float inv_wnorm_ = 1.0f;
   std::vector<float> erb_norm_denom_; // [481]
