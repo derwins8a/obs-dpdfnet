@@ -48,8 +48,8 @@ void dbg_rms_line(const char *tag, const float *p, size_t n) {
 constexpr char kMagic[8] = {'D', 'P', 'D', 'F', '2', 'B', 'I', 'N'};
 constexpr uint32_t kVersion = 1;
 
-bool cpu_has_avx2_fma() {
 #if DPDFNET_X86_64
+bool cpu_has_avx2_fma() {
 #if defined(__GNUC__) || defined(__clang__)
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #elif defined(_MSC_VER)
@@ -68,10 +68,8 @@ bool cpu_has_avx2_fma() {
 #else
   return false;
 #endif
-#else
-  return false;
-#endif
 }
+#endif // DPDFNET_X86_64
 
 template <typename T> T read_pod(std::ifstream &in) {
   T val{};
